@@ -37,6 +37,7 @@ stateDiagram-v2
 - 心跳间隔 10s；服务端每 5s 扫描一次，超过 120s 未活动的 View 连同设备一起释放。
 - 页面关闭时用 `sendBeacon` 调 `/api/release` 并带 `grace_s: 15`：15 秒内有心跳或任意 API 调用（例如刷新后的新页面）就取消释放，保留选中状态；超时回收。宽限期必须大于心跳间隔（10s），避免释放请求晚到把活着的页面误回收。
 - View id 存在 `sessionStorage`：刷新页面（`navigation.type === "reload"`）复用原 View，选中状态和预览保持；复制标签页或新开窗口不复用，各自领新 id。
+- 每个页面实例有自己的 `instance` 随机串。复用已有 View 前要 `POST /api/claim`：原实例还在活动时返回 403，只有原页面已经发出释放（处于宽限期）才允许接管。这样即使 `sessionStorage` 被复制，两个页面也不会共用一个 View。
 
 ## 节点占用
 
@@ -62,10 +63,11 @@ sequenceDiagram
 | 路径 | 说明 |
 | --- | --- |
 | `POST /api/session` | 创建 View，返回 `{"view_id": N}` |
-| `POST /api/heartbeat` | `{"view": N}`，保活 |
+| `POST /api/claim` | `{"view": N, "instance": "..."}`，接管空闲的 View；原实例仍活动时 403 |
+| `POST /api/heartbeat` | `{"view": N, "instance": "..."}`，保活；实例不符返回 403 |
 | `POST /api/release` | `{"view": N, "grace_s": 15}`，宽限期内有活动则取消释放，`grace_s` 缺省为 0 |
 | `GET /api/nodes/events` | 该 View 的 SSE，节点占用变化时推送 `nodes` 事件 |
 | `GET/POST /api/*` | 其余接口都带 `?view=N`；View 不存在或已释放返回 410 |
 | `GET /stream/{view}/{session_id}` | 该 View 的 MJPEG；session 不匹配返回 410 |
 
-错误映射：`400` 请求体/参数错误，`410` View 过期，`409` 选择或预览已变化，`422` 设备占用或命令被拒，`503` 相机线程忙。
+错误映射：`400` 请求体/参数错误，`403` View 属于其他页面实例，`410` View 过期，`409` 选择或预览已变化，`422` 设备占用或命令被拒，`503` 相机线程忙。

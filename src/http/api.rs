@@ -23,6 +23,7 @@ use tokio::sync::broadcast::{Receiver, error::RecvError};
 pub(super) fn routes() -> Router<Service> {
     Router::new()
         .route("/api/session", post(create_view))
+        .route("/api/claim", post(claim))
         .route("/api/heartbeat", post(heartbeat))
         .route("/api/release", post(release))
         .route("/api/nodes", get(nodes))
@@ -47,8 +48,21 @@ struct ViewQuery {
     view: u64,
 }
 
-async fn create_view(State(service): State<Service>) -> Response {
-    match service.create_view() {
+#[derive(Deserialize, Default)]
+struct CreateViewRequest {
+    #[serde(default)]
+    instance: Option<String>,
+}
+
+async fn create_view(
+    State(service): State<Service>,
+    payload: JsonRequest<CreateViewRequest>,
+) -> Response {
+    let instance = match payload {
+        Ok(Json(request)) => request.instance,
+        Err(error) => return error_reply(error.status(), error.body_text()),
+    };
+    match service.create_view(instance.as_deref()) {
         Ok(view) => (
             [(header::CACHE_CONTROL, "no-store")],
             Json(json!({"view_id": view})),
@@ -62,12 +76,30 @@ async fn create_view(State(service): State<Service>) -> Response {
 struct ViewRequest {
     view: ViewId,
     #[serde(default)]
+    instance: Option<String>,
+    #[serde(default)]
     grace_s: u64,
+}
+
+#[derive(Deserialize)]
+struct ClaimRequest {
+    view: ViewId,
+    instance: String,
+}
+
+async fn claim(State(service): State<Service>, payload: JsonRequest<ClaimRequest>) -> Response {
+    match payload {
+        Ok(Json(request)) => match service.claim_view(request.view, &request.instance) {
+            Ok(()) => StatusCode::NO_CONTENT.into_response(),
+            Err(failure) => failure_reply(failure),
+        },
+        Err(error) => error_reply(error.status(), error.body_text()),
+    }
 }
 
 async fn heartbeat(State(service): State<Service>, payload: JsonRequest<ViewRequest>) -> Response {
     match payload {
-        Ok(Json(request)) => match service.subscribe(request.view) {
+        Ok(Json(request)) => match service.subscribe(request.view, request.instance.as_deref()) {
             Ok(_) => StatusCode::NO_CONTENT.into_response(),
             Err(failure) => failure_reply(failure),
         },
@@ -79,7 +111,11 @@ async fn release(State(service): State<Service>, payload: JsonRequest<ViewReques
     match payload {
         Ok(Json(request)) => {
             service
-                .release_view(request.view, Duration::from_secs(request.grace_s))
+                .release_view(
+                    request.view,
+                    request.instance.as_deref(),
+                    Duration::from_secs(request.grace_s),
+                )
                 .await;
             StatusCode::NO_CONTENT.into_response()
         }
@@ -121,7 +157,7 @@ async fn status(State(service): State<Service>, Query(view): Query<ViewQuery>) -
     reply(&service, view.view, Command::Status).await
 }
 async fn metadata(State(service): State<Service>, Query(view): Query<ViewQuery>) -> Response {
-    let output = match service.subscribe(view.view) {
+    let output = match service.subscribe(view.view, None) {
         Ok(output) => output,
         Err(failure) => return failure_reply(failure),
     };
@@ -314,5 +350,9 @@ fn reply_result(result: Result<Value, Failure>) -> Response {
         Err(Failure::Expired) => {
             error_reply(StatusCode::GONE, "view session expired; reload the page")
         }
+        Err(Failure::Foreign) => error_reply(
+            StatusCode::FORBIDDEN,
+            "view session belongs to another page; open a new session",
+        ),
     }
 }

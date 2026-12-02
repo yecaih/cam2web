@@ -53,7 +53,7 @@ impl Views {
         });
     }
 
-    pub(super) fn create(self: &Arc<Self>) -> Result<ViewId, Failure> {
+    pub(super) fn create(self: &Arc<Self>, instance: Option<&str>) -> Result<ViewId, Failure> {
         let id = self.last_id.fetch_add(1, Ordering::Relaxed) + 1;
         let (commands, requests) = mpsc::channel(16);
         let (publisher, output) = watch::channel(Output::default());
@@ -81,6 +81,7 @@ impl Views {
                 commands,
                 output,
                 last_seen: Mutex::new(Instant::now()),
+                instance: Mutex::new(instance.map(str::to_owned)),
                 retire_at: Mutex::new(None),
                 streams: AtomicUsize::new(0),
             }),
@@ -95,6 +96,34 @@ impl Views {
         Some(handle)
     }
 
+    pub(super) fn verify(&self, id: ViewId, instance: Option<&str>) -> Result<(), Failure> {
+        let handle = self.get(id).ok_or(Failure::Expired)?;
+        if let Some(instance) = instance {
+            let current = lock(&handle.instance);
+            if current.as_deref().is_some_and(|owner| owner != instance) {
+                return Err(Failure::Foreign);
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn claim(&self, id: ViewId, instance: &str) -> Result<(), Failure> {
+        let handle = lock(&self.entries)
+            .get(&id)
+            .cloned()
+            .ok_or(Failure::Expired)?;
+        let mut current = lock(&handle.instance);
+        let orphaned = lock(&handle.retire_at).is_some();
+        if current.as_deref().is_some_and(|owner| owner != instance) && !orphaned {
+            return Err(Failure::Foreign);
+        }
+        *current = Some(instance.to_owned());
+        drop(current);
+        handle.touch();
+        *lock(&handle.retire_at) = None;
+        Ok(())
+    }
+
     pub(super) fn subscribe_owners(&self) -> broadcast::Receiver<()> {
         self.owners.subscribe()
     }
@@ -106,7 +135,18 @@ impl Views {
         }
     }
 
-    pub(super) async fn release(&self, id: ViewId, grace: Duration) {
+    pub(super) async fn release(&self, id: ViewId, instance: Option<&str>, grace: Duration) {
+        if let Some(instance) = instance {
+            let handle = lock(&self.entries).get(&id).cloned();
+            let own = handle.is_some_and(|handle| {
+                lock(&handle.instance)
+                    .as_deref()
+                    .is_none_or(|owner| owner == instance)
+            });
+            if !own {
+                return;
+            }
+        }
         if grace.is_zero() {
             self.shutdown(id).await;
         } else {
@@ -138,6 +178,7 @@ pub(super) struct ViewHandle {
     commands: mpsc::Sender<Request>,
     output: watch::Receiver<Output>,
     last_seen: Mutex<Instant>,
+    instance: Mutex<Option<String>>,
     retire_at: Mutex<Option<Instant>>,
     streams: AtomicUsize,
 }
@@ -286,7 +327,7 @@ mod tests {
     #[tokio::test]
     async fn shutting_a_view_down_removes_it() {
         let views = Views::new(Vec::new());
-        let id = views.create().unwrap();
+        let id = views.create(None).unwrap();
         assert!(views.get(id).is_some());
         views.shutdown(id).await;
         assert!(views.get(id).is_none());
@@ -295,7 +336,7 @@ mod tests {
     #[tokio::test]
     async fn reaper_removes_idle_views() {
         let views = Views::new(Vec::new());
-        let id = views.create().unwrap();
+        let id = views.create(None).unwrap();
         *lock(&views.entries.lock().unwrap()[&id].last_seen) =
             Instant::now() - VIEW_TTL - Duration::from_secs(1);
         views.reap().await;
@@ -305,7 +346,7 @@ mod tests {
     #[tokio::test]
     async fn retired_views_survive_the_grace_and_activity() {
         let views = Views::new(Vec::new());
-        let id = views.create().unwrap();
+        let id = views.create(None).unwrap();
         views.retire(id, Duration::from_secs(30));
         views.reap().await;
         assert!(views.get(id).is_some());

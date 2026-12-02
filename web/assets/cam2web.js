@@ -48,6 +48,7 @@ async function requestJson(path, signal, payload) {
   try { message = parseJson(source)?.error; } catch { /* HTTP status is the fallback. */ }
   const error = new ApiError(reply.status, typeof message === 'string' ? message : `HTTP ${reply.status}`);
   if (reply.status === 410) void viewSession.renew();
+  if (reply.status === 403) void viewSession.renew(false);
   throw error;
 }
 
@@ -58,6 +59,7 @@ class ViewSession {
   static graceMs = 15000;
   static storageKey = 'cam2web.view';
   #id = null;
+  #instance = `${Math.random().toString(36).slice(2)}${Date.now().toString(36)}`;
   #heartbeat = null;
   #renewing = null;
   #idListeners = new Set();
@@ -74,43 +76,65 @@ class ViewSession {
     return () => this.#idListeners.delete(listener);
   }
   async ready() {
-    this.#adopt();
+    await this.#adopt();
     while (this.#id === null) {
       await this.renew();
       if (this.#id === null) await wait(200);
     }
   }
-  renew() {
-    this.#renewing ??= this.#create()
+  renew(release = true) {
+    this.#renewing ??= this.#create(release)
       .catch(() => { setTimeout(() => { void this.renew(); }, 1000); })
       .finally(() => { this.#renewing = null; });
     return this.#renewing;
   }
-  #adopt() {
+  async #adopt() {
     const stored = sessionStorage.getItem(ViewSession.storageKey);
     if (stored === null) return;
     const reloaded = performance.getEntriesByType('navigation')
       .some(entry => entry.type === 'reload');
     const id = Number(stored);
     if (reloaded && Number.isInteger(id)) {
-      this.#id = id;
-      this.#beat();
-      this.#announce();
-    } else {
-      sessionStorage.removeItem(ViewSession.storageKey);
+      for (const delayMs of [0, 300]) {
+        if (delayMs) await wait(delayMs);
+        const status = await this.#claim(id);
+        if (status === 204) {
+          this.#id = id;
+          this.#beat();
+          this.#announce();
+          return;
+        }
+        if (status !== 403) break;
+      }
+    }
+    sessionStorage.removeItem(ViewSession.storageKey);
+  }
+  async #claim(id) {
+    try {
+      const reply = await fetch('/api/claim', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ view: id, instance: this.#instance }),
+      });
+      return reply.status;
+    } catch {
+      return null;
     }
   }
-  async #create() {
+  async #create(release) {
     const previous = this.#id;
     this.#id = null;
     this.#stopBeat();
-    if (previous !== null) {
+    if (previous !== null && release) {
       void fetch('/api/release', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ view: previous }),
+        body: JSON.stringify({ view: previous, instance: this.#instance }),
       }).catch(() => {});
     }
-    const reply = await fetch('/api/session', { method: 'POST', cache: 'no-store' });
+    const reply = await fetch('/api/session', {
+      method: 'POST', cache: 'no-store',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ instance: this.#instance }),
+    });
     if (!reply.ok) throw new ApiError(reply.status, `创建窗口会话失败（HTTP ${reply.status}）`);
     const { view_id: id } = await reply.json();
     sessionStorage.setItem(ViewSession.storageKey, String(id));
@@ -136,9 +160,10 @@ class ViewSession {
     try {
       const reply = await fetch('/api/heartbeat', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ view: id }),
+        body: JSON.stringify({ view: id, instance: this.#instance }),
       });
       if (reply.status === 410) void this.renew();
+      else if (reply.status === 403) void this.renew(false);
     } catch { /* The next heartbeat retries. */ }
   }
   #release() {
@@ -146,7 +171,9 @@ class ViewSession {
     if (id === null) return;
     this.#stopBeat();
     navigator.sendBeacon?.('/api/release', new Blob(
-      [JSON.stringify({ view: id, grace_s: ViewSession.graceMs / 1000 })],
+      [JSON.stringify({
+        view: id, instance: this.#instance, grace_s: ViewSession.graceMs / 1000,
+      })],
       { type: 'application/json' }));
   }
 }

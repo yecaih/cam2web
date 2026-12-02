@@ -59,6 +59,7 @@ pub enum Failure {
     Stale,
     Unavailable,
     Expired,
+    Foreign,
 }
 
 impl From<anyhow::Error> for Failure {
@@ -99,12 +100,16 @@ impl Service {
         Ok(Self { views })
     }
 
-    pub fn create_view(&self) -> Result<ViewId, Failure> {
-        self.views.create()
+    pub fn create_view(&self, instance: Option<&str>) -> Result<ViewId, Failure> {
+        self.views.create(instance)
     }
 
-    pub async fn release_view(&self, view: ViewId, grace: Duration) {
-        self.views.release(view, grace).await;
+    pub fn claim_view(&self, view: ViewId, instance: &str) -> Result<(), Failure> {
+        self.views.claim(view, instance)
+    }
+
+    pub async fn release_view(&self, view: ViewId, instance: Option<&str>, grace: Duration) {
+        self.views.release(view, instance, grace).await;
     }
 
     pub async fn request(&self, view: ViewId, command: Command) -> Reply {
@@ -123,7 +128,12 @@ impl Service {
             .await
     }
 
-    pub fn subscribe(&self, view: ViewId) -> Result<watch::Receiver<Output>, Failure> {
+    pub fn subscribe(
+        &self,
+        view: ViewId,
+        instance: Option<&str>,
+    ) -> Result<watch::Receiver<Output>, Failure> {
+        self.views.verify(view, instance)?;
         Ok(self.view(view)?.output())
     }
 
