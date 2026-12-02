@@ -10,7 +10,7 @@ use crate::{
     v4l::{CaptureEvent, FormatRequest},
 };
 use anyhow::{Context, Result};
-use std::sync::Arc;
+use std::{sync::Arc, time::Instant};
 
 const CAPTURE_POLL_TIMEOUT_MS: i32 = 20;
 
@@ -25,7 +25,7 @@ impl Camera {
         if let Some(selection) = &mut self.selection
             && let Err(error) = selection.device.stop()
         {
-            self.selection = None;
+            self.drop_selection();
             return Err(error).context("stop preview; device selection revoked");
         }
         Ok(())
@@ -112,8 +112,10 @@ impl Camera {
         };
         match selection.device.capture(CAPTURE_POLL_TIMEOUT_MS) {
             Ok(CaptureEvent::Frame(frame)) => {
+                let now = Instant::now();
                 let mut diagnostics = lock(&session.diagnostics);
                 diagnostics.captured_count += 1;
+                diagnostics.capture_rate.record(now);
                 diagnostics.last_capture_unix_ms = Some(unix_ms());
                 diagnostics.last_sequence = Some(frame.sequence);
                 drop(diagnostics);

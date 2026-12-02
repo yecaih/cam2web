@@ -1,3 +1,4 @@
+use super::registry::NodeOwners;
 use crate::{
     config::{DeviceProfile, short_video_name},
     v4l::{Capabilities, Device},
@@ -38,6 +39,8 @@ impl Inventory {
     pub(super) fn nodes(
         &self,
         selected: Option<(DeviceIdentity, &Capabilities)>,
+        owners: &NodeOwners,
+        viewer: u64,
     ) -> Result<Vec<Node>> {
         let video_nodes = video_nodes()?;
         let mut nodes = Vec::new();
@@ -56,8 +59,10 @@ impl Inventory {
                     false
                 }
             };
+            let id = node.path.display().to_string();
             nodes.push(Node {
-                id: node.path.display().to_string(),
+                in_use: owners.owner(&id).is_some_and(|owner| owner != viewer),
+                id,
                 name: node.name.clone(),
                 path: node.path.clone(),
                 has_profile,
@@ -98,6 +103,7 @@ pub(super) struct Node {
     capabilities: Option<Capabilities>,
     error: Option<String>,
     has_profile: bool,
+    in_use: bool,
 }
 
 struct VideoNode {

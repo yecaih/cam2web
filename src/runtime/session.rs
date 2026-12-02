@@ -18,7 +18,6 @@ pub(super) struct PreviewSnapshot {
 
 pub(super) struct Session {
     pub(super) preview: PreviewSnapshot,
-    started_at: Instant,
     pub(super) pipeline: Mutex<Pipeline>,
     pub(super) diagnostics: Mutex<Diagnostics>,
 }
@@ -36,7 +35,6 @@ impl Session {
                 requested,
                 spec,
             },
-            started_at: Instant::now(),
             pipeline: Mutex::new(pipeline),
             diagnostics: Mutex::default(),
         }
@@ -44,9 +42,9 @@ impl Session {
 
     pub(super) fn snapshot(&self) -> Diagnostics {
         let mut diagnostics = lock(&self.diagnostics).clone();
-        let elapsed_seconds = self.started_at.elapsed().as_secs_f64().max(0.001);
-        diagnostics.capture_fps = diagnostics.captured_count as f64 / elapsed_seconds;
-        diagnostics.output_fps = diagnostics.output_count as f64 / elapsed_seconds;
+        let now = Instant::now();
+        diagnostics.capture_fps = diagnostics.capture_rate.rate(now);
+        diagnostics.output_fps = diagnostics.output_rate.rate(now);
         diagnostics
     }
 }

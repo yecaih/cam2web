@@ -2,6 +2,7 @@ mod camera;
 mod diagnostics;
 mod discovery;
 mod handoff;
+mod registry;
 mod session;
 
 use crate::{
@@ -11,12 +12,13 @@ use crate::{
 };
 use anyhow::{Result, anyhow};
 use axum::body::Bytes;
-use camera::Camera;
-use handoff::{LatestFrameSlot, run_processor};
+use registry::Views;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{sync::Arc, thread};
-use tokio::sync::{mpsc, oneshot, watch};
+use std::{sync::Arc, time::Duration};
+use tokio::sync::{oneshot, watch};
+
+pub use registry::{StreamGuard, ViewId};
 
 #[derive(Deserialize)]
 pub struct Target {
@@ -48,6 +50,7 @@ pub enum Command {
     Stop(PreviewTarget),
     Control(ControlGroup, Target, u32, ControlValue),
     Parameter(PreviewTarget, String, String, Value),
+    Shutdown,
 }
 
 #[derive(Debug)]
@@ -55,6 +58,7 @@ pub enum Failure {
     Invalid(String),
     Stale,
     Unavailable,
+    Expired,
 }
 
 impl From<anyhow::Error> for Failure {
@@ -85,56 +89,60 @@ pub struct Output {
 
 #[derive(Clone)]
 pub struct Service {
-    commands: mpsc::Sender<Request>,
-    output: watch::Receiver<Output>,
+    views: Arc<Views>,
 }
 
 impl Service {
     pub fn spawn(profiles: Vec<DeviceProfile>) -> Result<Self> {
-        let (commands, requests) = mpsc::channel(16);
-        let (publisher, output) = watch::channel(Output::default());
-        let frame_slot = Arc::new(LatestFrameSlot::default());
-        let processing_slot = Arc::clone(&frame_slot);
-        let processed_frames = publisher.clone();
-        thread::Builder::new()
-            .name("cam2web-process".into())
-            .spawn(move || run_processor(&processing_slot, &processed_frames))?;
-        let shutdown_slot = Arc::clone(&frame_slot);
-        if let Err(error) = thread::Builder::new()
-            .name("cam2web-capture".into())
-            .spawn(move || Camera::new(profiles, frame_slot, publisher).run(requests))
-        {
-            shutdown_slot.close();
-            return Err(error.into());
-        }
-        Ok(Self { commands, output })
+        let views = Views::new(profiles);
+        views.spawn_reaper();
+        Ok(Self { views })
     }
 
-    pub async fn request(&self, command: Command) -> Reply {
-        self.send_request(|sender| Request::Command(command, sender))
+    pub fn create_view(&self) -> Result<ViewId, Failure> {
+        self.views.create()
+    }
+
+    pub async fn release_view(&self, view: ViewId, grace: Duration) {
+        self.views.release(view, grace).await;
+    }
+
+    pub async fn request(&self, view: ViewId, command: Command) -> Reply {
+        self.view(view)?.request(command).await
+    }
+
+    pub async fn request_controls(&self, view: ViewId, group: ControlGroup) -> Reply {
+        self.view(view)?
+            .request_controls(ControlRead::List(group))
             .await
     }
 
-    pub async fn request_controls(&self, group: ControlGroup) -> Reply {
-        self.send_request(|sender| Request::Controls(ControlRead::List(group), sender))
+    pub async fn request_control_values(&self, view: ViewId, target: Target) -> Reply {
+        self.view(view)?
+            .request_controls(ControlRead::Values(target))
             .await
     }
 
-    pub async fn request_control_values(&self, target: Target) -> Reply {
-        self.send_request(|sender| Request::Controls(ControlRead::Values(target), sender))
-            .await
+    pub fn subscribe(&self, view: ViewId) -> Result<watch::Receiver<Output>, Failure> {
+        Ok(self.view(view)?.output())
     }
 
-    async fn send_request(&self, request: impl FnOnce(Responder) -> Request) -> Reply {
-        let (sender, reply) = oneshot::channel();
-        self.commands
-            .try_send(request(sender))
-            .map_err(|_| Failure::Unavailable)?;
-        reply.await.map_err(|_| Failure::Unavailable)?
+    pub fn subscribe_node_events(
+        &self,
+        view: ViewId,
+    ) -> Result<tokio::sync::broadcast::Receiver<()>, Failure> {
+        self.view(view)?;
+        Ok(self.views.subscribe_owners())
     }
 
-    pub fn subscribe(&self) -> watch::Receiver<Output> {
-        self.output.clone()
+    pub fn stream(&self, view: ViewId) -> Result<(watch::Receiver<Output>, StreamGuard), Failure> {
+        let handle = self.view(view)?;
+        let output = handle.output();
+        Ok((output, handle.stream()))
+    }
+
+    fn view(&self, view: ViewId) -> Result<Arc<registry::ViewHandle>, Failure> {
+        self.views.get(view).ok_or(Failure::Expired)
     }
 }
 

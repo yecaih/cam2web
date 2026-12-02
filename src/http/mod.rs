@@ -38,7 +38,7 @@ pub async fn serve(listener: TcpListener, service: Service) -> io::Result<()> {
             }),
         )
         .merge(api::routes())
-        .route("/stream/{session_id}", get(mjpeg::stream_preview))
+        .route("/stream/{view_id}/{session_id}", get(mjpeg::stream_preview))
         .with_state(service);
     axum::serve(transport::TimedListener(listener), app).await
 }

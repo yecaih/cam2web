@@ -1,5 +1,5 @@
 use super::error_reply;
-use crate::runtime::{Output, Service};
+use crate::runtime::{Output, Service, StreamGuard};
 use axum::{
     body::{Body, Bytes},
     extract::{Path, State},
@@ -16,6 +16,7 @@ struct Multipart {
     output: watch::Receiver<Output>,
     session_id: u64,
     part: Part,
+    _view: Option<StreamGuard>,
 }
 
 enum Part {
@@ -63,9 +64,14 @@ impl Multipart {
 
 pub(super) async fn stream_preview(
     State(service): State<Service>,
-    Path(session_id): Path<u64>,
+    Path((view_id, session_id)): Path<(u64, u64)>,
 ) -> Response {
-    let mut output = service.subscribe();
+    let (mut output, view) = match service.stream(view_id) {
+        Ok(stream) => stream,
+        Err(_) => {
+            return error_reply(StatusCode::GONE, "view session expired; reload the page");
+        }
+    };
     if output.borrow().session_id != Some(session_id) {
         return error_reply(StatusCode::GONE, "preview session ended; reload status");
     }
@@ -75,6 +81,7 @@ pub(super) async fn stream_preview(
             output,
             session_id,
             part: Part::AwaitFrame,
+            _view: Some(view),
         },
         Multipart::next,
     );
@@ -106,6 +113,7 @@ mod tests {
             output: receiver,
             session_id: 42,
             part: Part::AwaitFrame,
+            _view: None,
         };
         for jpeg in [b"old".as_slice(), b"latest".as_slice()] {
             sender.send_replace(Output {

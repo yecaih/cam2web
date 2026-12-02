@@ -6,6 +6,7 @@ use super::{
     diagnostics::{Diagnostics, unix_ms},
     discovery::{DeviceIdentity, Inventory, device_identity, identity_from_metadata},
     handoff::LatestFrameSlot,
+    registry::NodeOwners,
     serialize,
     session::{Session, lock},
 };
@@ -55,10 +56,19 @@ pub(super) struct Camera {
     session: Option<Arc<Session>>,
     frame_slot: Arc<LatestFrameSlot>,
     preview_publisher: watch::Sender<Output>,
+    view_id: u64,
+    owners: Arc<NodeOwners>,
     last_issued_id: u64,
     last_error: Option<String>,
     last_diagnostics: Diagnostics,
     parameter_overrides: HashMap<String, ParameterOverrides>,
+}
+
+impl Drop for Camera {
+    fn drop(&mut self) {
+        drop(self.selection.take());
+        self.owners.release_view(self.view_id);
+    }
 }
 
 impl Camera {
@@ -66,6 +76,8 @@ impl Camera {
         profiles: Vec<DeviceProfile>,
         frame_slot: Arc<LatestFrameSlot>,
         preview_publisher: watch::Sender<Output>,
+        view_id: u64,
+        owners: Arc<NodeOwners>,
     ) -> Self {
         Self {
             inventory: Inventory::new(profiles),
@@ -74,6 +86,8 @@ impl Camera {
             session: None,
             frame_slot,
             preview_publisher,
+            view_id,
+            owners,
             last_issued_id: unix_ms().saturating_mul(1024),
             last_error: None,
             last_diagnostics: Diagnostics::default(),
@@ -103,6 +117,10 @@ impl Camera {
             };
             if let Some(request) = request {
                 self.check_identity();
+                if let Request::Command(Command::Shutdown, sender) = request {
+                    let _ = sender.send(Ok(Value::Null));
+                    break;
+                }
                 self.handle_request(request);
             } else {
                 self.step_control_scan();
@@ -113,6 +131,8 @@ impl Camera {
             self.poll_frame();
         }
         let _ = self.stop_preview();
+        self.drop_selection();
+        self.owners.release_view(self.view_id);
         self.frame_slot.close();
     }
 
@@ -147,7 +167,7 @@ impl Camera {
                     .selection
                     .as_ref()
                     .map(|selected| (selected.identity, &selected.snapshot.capabilities));
-                serialize(self.inventory.nodes(selected)?)
+                serialize(self.inventory.nodes(selected, &self.owners, self.view_id)?)
             }
             Command::Status => Ok(self.status()),
             Command::Select(node_id) => {
@@ -174,6 +194,7 @@ impl Camera {
                 self.stop_preview()?;
                 Ok(self.status())
             }
+            Command::Shutdown => Ok(Value::Null),
             Command::Control(group, target, id, value) => {
                 self.require_target(&target)?;
                 let value = match value {
@@ -270,9 +291,34 @@ impl Camera {
 
     fn select(&mut self, node_id: &str) -> Result<()> {
         let path = self.inventory.path_for(node_id)?;
-        let stopped = self.stop_preview();
-        self.selection = None;
-        stopped?;
+        anyhow::ensure!(
+            self.owners.acquire(node_id, self.view_id),
+            "{node_id} 已被其他窗口占用"
+        );
+        let previous = self
+            .selection
+            .as_ref()
+            .map(|selected| selected.snapshot.node_id.clone());
+        let cleanup = self.stop_preview();
+        if previous.as_deref() != Some(node_id) {
+            self.drop_selection();
+        } else {
+            self.selection = None;
+        }
+        let result = cleanup.and_then(|()| {
+            anyhow::ensure!(
+                self.owners.acquire(node_id, self.view_id),
+                "{node_id} 已被其他窗口占用"
+            );
+            self.open_selection(node_id, path)
+        });
+        if result.is_err() {
+            self.owners.release(node_id, self.view_id);
+        }
+        result
+    }
+
+    fn open_selection(&mut self, node_id: &str, path: PathBuf) -> Result<()> {
         let identity = device_identity(&path)?;
         let mut device = Device::open(&path)?;
         anyhow::ensure!(
@@ -309,6 +355,13 @@ impl Camera {
         Ok(())
     }
 
+    fn drop_selection(&mut self) {
+        if let Some(selected) = self.selection.take() {
+            self.owners
+                .release(&selected.snapshot.node_id, self.view_id);
+        }
+    }
+
     fn check_identity(&mut self) {
         let Some(selection) = &self.selection else {
             return;
@@ -320,7 +373,7 @@ impl Camera {
 
     fn invalidate(&mut self, reason: String) {
         let cleanup = self.stop_preview();
-        self.selection = None;
+        self.drop_selection();
         self.last_error = Some(match cleanup {
             Ok(()) => reason,
             Err(error) => format!("{reason}; additionally {error:#}"),

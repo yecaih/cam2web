@@ -35,7 +35,8 @@ class ApiError extends Error {
   constructor(status, message) { super(message); this.status = status; }
 }
 async function requestJson(path, signal, payload) {
-  const reply = await fetch(`/api/${path}`, {
+  const query = viewSession.id === null ? '' : `?view=${viewSession.id}`;
+  const reply = await fetch(`/api/${path}${query}`, {
     cache: 'no-store', signal,
     ...(payload === undefined ? {} : {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: encodeJson(payload),
@@ -45,8 +46,112 @@ async function requestJson(path, signal, payload) {
   if (reply.ok) return source ? parseJson(source) : undefined;
   let message;
   try { message = parseJson(source)?.error; } catch { /* HTTP status is the fallback. */ }
-  throw new ApiError(reply.status, typeof message === 'string' ? message : `HTTP ${reply.status}`);
+  const error = new ApiError(reply.status, typeof message === 'string' ? message : `HTTP ${reply.status}`);
+  if (reply.status === 410) void viewSession.renew();
+  throw error;
 }
+
+const wait = delayMs => new Promise(resolve => setTimeout(resolve, delayMs));
+
+class ViewSession {
+  static heartbeatMs = 10000;
+  static graceMs = 15000;
+  static storageKey = 'cam2web.view';
+  #id = null;
+  #heartbeat = null;
+  #renewing = null;
+  #idListeners = new Set();
+
+  constructor() {
+    window.addEventListener('pagehide', event => { if (!event.persisted) this.#release(); });
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) void this.#ping();
+    });
+  }
+  get id() { return this.#id; }
+  onIdChange(listener) {
+    this.#idListeners.add(listener);
+    return () => this.#idListeners.delete(listener);
+  }
+  async ready() {
+    this.#adopt();
+    while (this.#id === null) {
+      await this.renew();
+      if (this.#id === null) await wait(200);
+    }
+  }
+  renew() {
+    this.#renewing ??= this.#create()
+      .catch(() => { setTimeout(() => { void this.renew(); }, 1000); })
+      .finally(() => { this.#renewing = null; });
+    return this.#renewing;
+  }
+  #adopt() {
+    const stored = sessionStorage.getItem(ViewSession.storageKey);
+    if (stored === null) return;
+    const reloaded = performance.getEntriesByType('navigation')
+      .some(entry => entry.type === 'reload');
+    const id = Number(stored);
+    if (reloaded && Number.isInteger(id)) {
+      this.#id = id;
+      this.#beat();
+      this.#announce();
+    } else {
+      sessionStorage.removeItem(ViewSession.storageKey);
+    }
+  }
+  async #create() {
+    const previous = this.#id;
+    this.#id = null;
+    this.#stopBeat();
+    if (previous !== null) {
+      void fetch('/api/release', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ view: previous }),
+      }).catch(() => {});
+    }
+    const reply = await fetch('/api/session', { method: 'POST', cache: 'no-store' });
+    if (!reply.ok) throw new ApiError(reply.status, `创建窗口会话失败（HTTP ${reply.status}）`);
+    const { view_id: id } = await reply.json();
+    sessionStorage.setItem(ViewSession.storageKey, String(id));
+    this.#id = id;
+    this.#beat();
+    this.#announce();
+    return id;
+  }
+  #announce() {
+    for (const listener of this.#idListeners) listener(this.#id);
+  }
+  #beat() {
+    this.#stopBeat();
+    this.#heartbeat = setInterval(() => { void this.#ping(); }, ViewSession.heartbeatMs);
+  }
+  #stopBeat() {
+    clearInterval(this.#heartbeat);
+    this.#heartbeat = null;
+  }
+  async #ping() {
+    const id = this.#id;
+    if (id === null) return;
+    try {
+      const reply = await fetch('/api/heartbeat', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ view: id }),
+      });
+      if (reply.status === 410) void this.renew();
+    } catch { /* The next heartbeat retries. */ }
+  }
+  #release() {
+    const id = this.#id;
+    if (id === null) return;
+    this.#stopBeat();
+    navigator.sendBeacon?.('/api/release', new Blob(
+      [JSON.stringify({ view: id, grace_s: ViewSession.graceMs / 1000 })],
+      { type: 'application/json' }));
+  }
+}
+
+const viewSession = new ViewSession();
 
 const streamBoundary = 'cam2web';
 class MultipartJpegReader {
@@ -152,10 +257,11 @@ class PreviewStream {
     this.#onMetadata = onMetadata;
   }
   setSession(sessionId) {
-    if (!isIdentity(sessionId)) { this.stop(); return; }
-    if (this.#subscription?.sessionId === sessionId) return;
+    if (!isIdentity(sessionId) || !isIdentity(viewSession.id)) { this.stop(); return; }
+    if (this.#subscription?.sessionId === sessionId &&
+        this.#subscription.viewId === viewSession.id) return;
     this.stop();
-    const subscription = { sessionId, attempt: null, retryTimer: null };
+    const subscription = { viewId: viewSession.id, sessionId, attempt: null, retryTimer: null };
     this.#subscription = subscription;
     this.#connect(subscription, 0);
   }
@@ -223,7 +329,7 @@ class PreviewStream {
     }
   }
   async #readStream(subscription, attempt) {
-    const reply = await fetch(`/stream/${encodeURIComponent(subscription.sessionId)}`, {
+    const reply = await fetch(`/stream/${encodeURIComponent(subscription.viewId)}/${encodeURIComponent(subscription.sessionId)}`, {
       cache: 'no-store', signal: attempt.abort.signal,
     });
     if (!reply.ok) throw new ApiError(reply.status, `流连接失败（HTTP ${reply.status}）`);
@@ -637,6 +743,7 @@ class Workbench {
   #controlWrites = Promise.resolve();
   #pendingControlWriteCount = 0;
   #nodeList = [];
+  #events = null;
   #nodeListKey = '';
   #lastNodesMs = -Infinity;
   #status = null;
@@ -663,8 +770,31 @@ class Workbench {
       this.#startMutation(this.#status?.preview ? 'stop' : 'start', {});
     });
     window.addEventListener('pagehide', () => this.stop());
-    window.addEventListener('pageshow', event => { if (event.persisted) this.#resume(); });
+    window.addEventListener('pageshow', event => { if (event.persisted) void this.#boot(); });
+    viewSession.onIdChange(() => this.#listenNodes());
+    void this.#boot();
+  }
+  async #boot() {
+    await viewSession.ready();
+    this.#listenNodes();
     this.#resume();
+  }
+  #listenNodes() {
+    this.#events?.close();
+    this.#events = null;
+    const id = viewSession.id;
+    if (id === null) return;
+    const events = new EventSource(`/api/nodes/events?view=${id}`);
+    this.#events = events;
+    events.addEventListener('nodes', () => {
+      this.#shouldRefreshNodes = true;
+      void this.#refresh();
+    });
+    events.addEventListener('error', () => {
+      if (events.readyState !== EventSource.CLOSED) return;
+      if (this.#events === events) this.#events = null;
+      void viewSession.renew();
+    });
   }
   #resume() {
     this.#isActive = true;
@@ -673,6 +803,8 @@ class Workbench {
     void this.#refresh();
   }
   stop() {
+    this.#events?.close();
+    this.#events = null;
     this.#isActive = false;
     this.#isFresh = false;
     this.#cancelRead();
@@ -799,15 +931,17 @@ class Workbench {
     } catch (error) {
       if (read.signal.aborted) return;
       this.#isFresh = false;
-      this.#stream.stop('预览连接中断');
-      this.#statusError = `状态查询失败：${error.message}`;
+      this.#stream.stop(error.status === 410 ? '窗口会话需要重建…' : '预览连接中断');
+      this.#statusError = error.status === 410 ?
+        '窗口会话已过期，正在重建…' : `状态查询失败：${error.message}`;
     } finally {
       await nodes;
       if (this.#read === read) {
         this.#read = null;
         if (hasNodeRefresh) this.#lastNodesMs = performance.now();
         this.#render();
-        this.#timer = setTimeout(() => this.#refresh(), this.#shouldRefreshNodes ? 0 : 2200);
+        const delayMs = this.#shouldRefreshNodes ? 0 : this.#status?.preview ? 1000 : 2200;
+        this.#timer = setTimeout(() => this.#refresh(), delayMs);
       }
     }
   }
@@ -869,7 +1003,9 @@ class Workbench {
   }
   #renderNodes(selection) {
     const camera = element('camera');
-    const key = showJson(this.#nodeList.map(node => [node.id, node.path, node.name ?? node.capabilities?.card]), 0);
+    const key = showJson(this.#nodeList.map(node => [
+      node.id, node.path, node.name ?? node.capabilities?.card, node.in_use === true,
+    ]), 0);
     if (key !== this.#nodeListKey) {
       this.#nodeListKey = key;
       const placeholder = makeElement('option', this.#nodeList.length ? '选择采集节点' : '未发现采集节点');
@@ -878,9 +1014,9 @@ class Workbench {
       camera.replaceChildren(placeholder);
       this.#nodeList.forEach((node, index) => {
         const title = [node.path ?? node.id, node.name ?? node.capabilities?.card].filter(Boolean).join(' · ');
-        const option = makeElement('option', title);
+        const option = makeElement('option', node.in_use ? `${title}（其他窗口在用）` : title);
         option.value = String(index);
-        option.disabled = !isIdentity(node.id);
+        option.disabled = !isIdentity(node.id) || node.in_use === true;
         camera.append(option);
       });
     }

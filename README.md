@@ -10,7 +10,13 @@ cargo run --release -- config/orin.toml
 
 `config/orin.toml` 是 Jetson Orin 上的 Himax RGB / ToF 示例；其他相机请换成对应的配置。已有可执行文件时，直接运行 `./cam2web config/orin.toml`。
 
-用示例配置启动后，打开 <http://localhost:8766/>（远程访问时把 `localhost` 换成板子的 IP），选中相机，点击「启动预览」。运行账号需要有 `/dev/video*` 的访问权限。服务无鉴权，请只在可信网络使用。
+用示例配置启动后，打开 <http://localhost:8765/>（远程访问时把 `localhost` 换成板子的 IP），选中相机，点击「启动预览」。运行账号需要有 `/dev/video*` 的访问权限。服务无鉴权，请只在可信网络使用。
+
+## 多窗口
+
+每个浏览器标签页有独立的会话：可以在一个窗口打开 `/dev/video0`，另一个窗口打开 `/dev/video1`，两路预览同时运行。同一条采集节点同一时刻只允许一个窗口占用，后选的窗口会看到「其他窗口在用」并无法选择；关闭标签页后 15 秒释放（这段时间内刷新页面会保留选中状态和预览），异常断开后超过 120 秒没有心跳也会自动释放。
+
+复制标签页会得到新的独立会话，不会和原窗口抢设备。实现细节见 [docs/architecture.md](docs/architecture.md)。
 
 ## 采集节点与控件节点
 

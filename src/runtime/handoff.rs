@@ -84,6 +84,7 @@ pub(super) fn run_processor(frame_slot: &LatestFrameSlot, publisher: &watch::Sen
                 });
                 if has_published {
                     diagnostics.output_count += 1;
+                    diagnostics.output_rate.record(Instant::now());
                     diagnostics.last_output_unix_ms = Some(unix_ms());
                 }
             }
