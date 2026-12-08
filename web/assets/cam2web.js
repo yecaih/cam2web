@@ -666,6 +666,7 @@ class FieldList {
     const commit = async () => {
       clearTimeout(wheelTimer);
       if (!input.isConnected || input.disabled || !row.isDirty) return;
+      row.editor.clampInPlace?.();
       let value;
       try { value = row.editor.get(); }
       catch (failure) { error.textContent = failure.message; return; }
@@ -688,10 +689,7 @@ class FieldList {
     const changeAndCommit = () => { markDirty(); void commit(); };
     if (!editorInput) input.addEventListener('click', changeAndCommit);
     else if (input.type === 'text') {
-      input.addEventListener('input', () => {
-        row.editor.clampInPlace?.();
-        markDirty();
-      });
+      input.addEventListener('input', markDirty);
       if (row.editor.adjustByWheel) {
         input.addEventListener('wheel', event => {
           if (input.disabled || document.activeElement !== input || event.ctrlKey || !event.deltaY) return;
@@ -701,7 +699,6 @@ class FieldList {
           wheelTimer = setTimeout(commit, 180);
         }, { passive: false });
       }
-      input.addEventListener('blur', () => { void commit(); });
       input.addEventListener('keydown', event => {
         if (event.key !== 'Enter' || event.isComposing) return;
         event.preventDefault();
