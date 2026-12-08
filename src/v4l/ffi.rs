@@ -45,6 +45,7 @@ const QUERY_CONTROL: Request<v4l2_query_ext_ctrl> = Request::new(numbers::VIDIOC
 const QUERY_MENU: Request<v4l2_querymenu> = Request::new(numbers::VIDIOC_QUERYMENU);
 const GET_CONTROL: Request<v4l2_ext_controls> = Request::new(numbers::VIDIOC_G_EXT_CTRLS);
 const SET_CONTROL: Request<v4l2_ext_controls> = Request::new(numbers::VIDIOC_S_EXT_CTRLS);
+const GET_FORMAT: Request<v4l2_format> = Request::new(numbers::VIDIOC_G_FMT);
 const SET_FORMAT: Request<v4l2_format> = Request::new(numbers::VIDIOC_S_FMT);
 const GET_INTERVAL: Request<v4l2_streamparm> = Request::new(numbers::VIDIOC_G_PARM);
 const SET_INTERVAL: Request<v4l2_streamparm> = Request::new(numbers::VIDIOC_S_PARM);
@@ -297,6 +298,15 @@ pub(super) struct RawSpec {
     pub size_bytes: u32,
 }
 
+pub(super) fn get_format(fd: RawFd) -> io::Result<RawSpec> {
+    let mut format = v4l2_format {
+        type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
+        ..Default::default()
+    };
+    GET_FORMAT.call(fd, &mut format)?;
+    Ok(single_plane_spec(format))
+}
+
 pub(super) fn set_format(fd: RawFd, fourcc: u32, width: u32, height: u32) -> io::Result<RawSpec> {
     let mut format = v4l2_format {
         type_: V4L2_BUF_TYPE_VIDEO_CAPTURE,
@@ -310,15 +320,19 @@ pub(super) fn set_format(fd: RawFd, fourcc: u32, width: u32, height: u32) -> io:
         ..Default::default()
     };
     SET_FORMAT.call(fd, &mut format)?;
+    Ok(single_plane_spec(format))
+}
+
+fn single_plane_spec(format: v4l2_format) -> RawSpec {
     // Single-plane capture uses the pix member of the format union.
     let pix = unsafe { format.fmt.pix };
-    Ok(RawSpec {
+    RawSpec {
         fourcc: pix.pixelformat,
         width: pix.width,
         height: pix.height,
         stride_bytes: pix.bytesperline,
         size_bytes: pix.sizeimage,
-    })
+    }
 }
 
 pub(super) fn stream_interval(

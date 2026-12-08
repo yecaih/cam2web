@@ -184,7 +184,7 @@ fn video_paths() -> Result<Vec<PathBuf>> {
     Ok(nodes)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct DeviceIdentity {
     filesystem_device: u64,
     inode: u64,

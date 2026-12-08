@@ -5,7 +5,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use super::{
-    builtins::{HimaxTofMetadata, HimaxTofPair, JpegEncode, ResizeNearest, ToRgb},
+    builtins::{HimaxTofMetadata, HimaxTofPair, JpegEncode, JpegPassthrough, ResizeNearest, ToRgb},
     config::{ModuleConfig, PipelineConfig},
     frame::PixelFormat,
     module::Module,
@@ -19,7 +19,10 @@ const IMAGE_REGISTRY: &[(&str, ModuleFactory)] = &[
     ("himax_tof_pair", build_module::<HimaxTofPair>),
     ("resize_nearest", build_module::<ResizeNearest>),
 ];
-const OUTPUT_REGISTRY: &[(&str, ModuleFactory)] = &[("jpeg_encode", build_module::<JpegEncode>)];
+const OUTPUT_REGISTRY: &[(&str, ModuleFactory)] = &[
+    ("jpeg_encode", build_module::<JpegEncode>),
+    ("jpeg_passthrough", build_module::<JpegPassthrough>),
+];
 
 fn build_module<Implementation: Module + DeserializeOwned + 'static>(
     config: &ModuleConfig,

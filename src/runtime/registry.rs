@@ -77,7 +77,6 @@ impl Views {
         lock(&self.entries).insert(
             id,
             Arc::new(ViewHandle {
-                id,
                 commands,
                 output,
                 last_seen: Mutex::new(Instant::now()),
@@ -90,37 +89,41 @@ impl Views {
     }
 
     pub(super) fn get(&self, id: ViewId) -> Option<Arc<ViewHandle>> {
-        let handle = lock(&self.entries).get(&id).cloned()?;
-        handle.touch();
-        *lock(&handle.retire_at) = None;
-        Some(handle)
+        self.get_for_instance(id, None).ok()
     }
 
-    pub(super) fn verify(&self, id: ViewId, instance: Option<&str>) -> Result<(), Failure> {
-        let handle = self.get(id).ok_or(Failure::Expired)?;
-        if let Some(instance) = instance {
-            let current = lock(&handle.instance);
-            if current.as_deref().is_some_and(|owner| owner != instance) {
-                return Err(Failure::Foreign);
-            }
+    pub(super) fn get_for_instance(
+        &self,
+        id: ViewId,
+        instance: Option<&str>,
+    ) -> Result<Arc<ViewHandle>, Failure> {
+        let entries = lock(&self.entries);
+        let handle = entries.get(&id).ok_or(Failure::Expired)?;
+        if !handle.matches_instance(instance) {
+            return Err(Failure::Foreign);
         }
-        Ok(())
+        handle.reactivate();
+        Ok(Arc::clone(handle))
     }
 
-    pub(super) fn claim(&self, id: ViewId, instance: &str) -> Result<(), Failure> {
-        let handle = lock(&self.entries)
-            .get(&id)
-            .cloned()
-            .ok_or(Failure::Expired)?;
+    pub(super) fn claim(
+        &self,
+        id: ViewId,
+        instance: &str,
+        previous_instance: Option<&str>,
+    ) -> Result<(), Failure> {
+        let entries = lock(&self.entries);
+        let handle = entries.get(&id).ok_or(Failure::Expired)?;
         let mut current = lock(&handle.instance);
-        let orphaned = lock(&handle.retire_at).is_some();
-        if current.as_deref().is_some_and(|owner| owner != instance) && !orphaned {
+        let can_claim = match previous_instance {
+            Some(previous) => current.as_deref() == Some(previous),
+            None => current.is_none() || lock(&handle.retire_at).is_some(),
+        };
+        if current.as_deref() != Some(instance) && !can_claim {
             return Err(Failure::Foreign);
         }
         *current = Some(instance.to_owned());
-        drop(current);
-        handle.touch();
-        *lock(&handle.retire_at) = None;
+        handle.reactivate();
         Ok(())
     }
 
@@ -128,53 +131,38 @@ impl Views {
         self.owners.subscribe()
     }
 
-    pub(super) fn retire(&self, id: ViewId, grace: Duration) {
-        let handle = lock(&self.entries).get(&id).cloned();
-        if let Some(handle) = handle {
-            *lock(&handle.retire_at) = Some(Instant::now() + grace);
-        }
-    }
-
     pub(super) async fn release(&self, id: ViewId, instance: Option<&str>, grace: Duration) {
-        if let Some(instance) = instance {
-            let handle = lock(&self.entries).get(&id).cloned();
-            let own = handle.is_some_and(|handle| {
-                lock(&handle.instance)
-                    .as_deref()
-                    .is_none_or(|owner| owner == instance)
-            });
-            if !own {
+        let removed = {
+            let mut entries = lock(&self.entries);
+            let Some(handle) = entries
+                .get(&id)
+                .filter(|handle| handle.matches_instance(instance))
+            else {
+                return;
+            };
+            if !grace.is_zero() {
+                *lock(&handle.retire_at) = Some(Instant::now() + grace);
                 return;
             }
-        }
-        if grace.is_zero() {
-            self.shutdown(id).await;
-        } else {
-            self.retire(id, grace);
-        }
-    }
-
-    pub(super) async fn shutdown(&self, id: ViewId) {
-        let handle = lock(&self.entries).remove(&id);
-        if let Some(handle) = handle {
+            entries.remove(&id)
+        };
+        if let Some(handle) = removed {
             handle.shutdown().await;
         }
     }
 
     async fn reap(&self) {
         let expired: Vec<_> = lock(&self.entries)
-            .values()
-            .filter(|handle| !handle.is_alive() || handle.retire_due())
-            .map(|handle| handle.id)
+            .extract_if(|_, handle| !handle.is_alive() || handle.retire_due())
+            .map(|(_, handle)| handle)
             .collect();
-        for id in expired {
-            self.shutdown(id).await;
+        for handle in expired {
+            handle.shutdown().await;
         }
     }
 }
 
 pub(super) struct ViewHandle {
-    id: ViewId,
     commands: mpsc::Sender<Request>,
     output: watch::Receiver<Output>,
     last_seen: Mutex<Instant>,
@@ -209,6 +197,19 @@ impl ViewHandle {
             .try_send(request(sender))
             .map_err(|_| Failure::Unavailable)?;
         reply.await.map_err(|_| Failure::Unavailable)?
+    }
+
+    fn matches_instance(&self, instance: Option<&str>) -> bool {
+        instance.is_none_or(|instance| {
+            lock(&self.instance)
+                .as_deref()
+                .is_none_or(|owner| owner == instance)
+        })
+    }
+
+    fn reactivate(&self) {
+        self.touch();
+        *lock(&self.retire_at) = None;
     }
 
     fn touch(&self) {
@@ -329,7 +330,7 @@ mod tests {
         let views = Views::new(Vec::new());
         let id = views.create(None).unwrap();
         assert!(views.get(id).is_some());
-        views.shutdown(id).await;
+        views.release(id, None, Duration::ZERO).await;
         assert!(views.get(id).is_none());
     }
 
@@ -347,14 +348,58 @@ mod tests {
     async fn retired_views_survive_the_grace_and_activity() {
         let views = Views::new(Vec::new());
         let id = views.create(None).unwrap();
-        views.retire(id, Duration::from_secs(30));
+        views.release(id, None, Duration::from_secs(30)).await;
         views.reap().await;
         assert!(views.get(id).is_some());
-        views.retire(id, Duration::from_secs(30));
+        views.release(id, None, Duration::from_secs(30)).await;
         *lock(&views.entries.lock().unwrap()[&id].retire_at) =
             Some(Instant::now() - Duration::from_secs(1));
         views.reap().await;
         assert!(views.get(id).is_none());
+    }
+
+    #[tokio::test]
+    async fn reload_claims_active_view_before_release_arrives() {
+        let views = Views::new(Vec::new());
+        let id = views.create(Some("old")).unwrap();
+        assert!(views.owners.acquire("/dev/video0", id));
+        assert!(matches!(
+            views.claim(id, "new", None),
+            Err(Failure::Foreign)
+        ));
+
+        views.claim(id, "new", Some("old")).unwrap();
+        views.claim(id, "new", Some("old")).unwrap();
+        views
+            .release(id, Some("old"), Duration::from_secs(15))
+            .await;
+        views.release(id, Some("old"), Duration::ZERO).await;
+        assert!(lock(&lock(&views.entries)[&id].retire_at).is_none());
+        assert!(matches!(
+            views.claim(id, "another", Some("old")),
+            Err(Failure::Foreign)
+        ));
+        assert!(views.get_for_instance(id, Some("new")).is_ok());
+        assert_eq!(views.owners.owner("/dev/video0"), Some(id));
+        views.release(id, Some("new"), Duration::ZERO).await;
+    }
+
+    #[tokio::test]
+    async fn reload_clears_grace_when_release_arrives_first() {
+        let views = Views::new(Vec::new());
+        let id = views.create(Some("old")).unwrap();
+        views
+            .release(id, Some("old"), Duration::from_secs(15))
+            .await;
+
+        assert!(matches!(
+            views.get_for_instance(id, Some("foreign")),
+            Err(Failure::Foreign)
+        ));
+        assert!(lock(&lock(&views.entries)[&id].retire_at).is_some());
+        views.claim(id, "new", Some("old")).unwrap();
+        assert!(lock(&lock(&views.entries)[&id].retire_at).is_none());
+        views.release(id, Some("new"), Duration::ZERO).await;
     }
 
     #[test]

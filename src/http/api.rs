@@ -85,11 +85,16 @@ struct ViewRequest {
 struct ClaimRequest {
     view: ViewId,
     instance: String,
+    previous_instance: Option<String>,
 }
 
 async fn claim(State(service): State<Service>, payload: JsonRequest<ClaimRequest>) -> Response {
     match payload {
-        Ok(Json(request)) => match service.claim_view(request.view, &request.instance) {
+        Ok(Json(request)) => match service.claim_view(
+            request.view,
+            &request.instance,
+            request.previous_instance.as_deref(),
+        ) {
             Ok(()) => StatusCode::NO_CONTENT.into_response(),
             Err(failure) => failure_reply(failure),
         },

@@ -9,6 +9,7 @@ pub(super) enum PixelFormat {
     Rgb3,
     Rggb,
     HimaxTof16,
+    Mjpg,
     Jpeg,
 }
 
@@ -19,6 +20,7 @@ impl PixelFormat {
             "GREY" => Ok(Self::Grey),
             "RGB3" => Ok(Self::Rgb3),
             "RGGB" => Ok(Self::Rggb),
+            "MJPG" => Ok(Self::Mjpg),
             _ => bail!("unsupported capture FourCC {fourcc:?}"),
         }
     }
@@ -30,6 +32,7 @@ impl PixelFormat {
             Self::Rgb3 => "RGB3",
             Self::Rggb => "RGGB",
             Self::HimaxTof16 => "Himax ToF 16-bit LE",
+            Self::Mjpg => "MJPG",
             Self::Jpeg => "JPEG",
         }
     }
@@ -46,7 +49,7 @@ impl PixelFormat {
             Self::Grey | Self::Rggb => 1,
             Self::HimaxTof16 => 2,
             Self::Rgb3 => 3,
-            Self::Jpeg => bail!("JPEG has no fixed row size"),
+            Self::Mjpg | Self::Jpeg => bail!("compressed JPEG has no fixed row size"),
         };
         width
             .checked_mul(bytes_per_pixel)
@@ -76,6 +79,9 @@ impl Layout {
 
     pub(super) fn required_bytes(self) -> Result<usize> {
         ensure!(self.width > 0 && self.height > 0, "zero-sized frame");
+        if self.format == PixelFormat::Mjpg {
+            return Ok(4); // SOI and EOI markers.
+        }
         let row_bytes = self.format.row_bytes(self.width)?;
         ensure!(
             self.stride_bytes >= row_bytes,

@@ -104,8 +104,13 @@ impl Service {
         self.views.create(instance)
     }
 
-    pub fn claim_view(&self, view: ViewId, instance: &str) -> Result<(), Failure> {
-        self.views.claim(view, instance)
+    pub fn claim_view(
+        &self,
+        view: ViewId,
+        instance: &str,
+        previous_instance: Option<&str>,
+    ) -> Result<(), Failure> {
+        self.views.claim(view, instance, previous_instance)
     }
 
     pub async fn release_view(&self, view: ViewId, instance: Option<&str>, grace: Duration) {
@@ -133,8 +138,7 @@ impl Service {
         view: ViewId,
         instance: Option<&str>,
     ) -> Result<watch::Receiver<Output>, Failure> {
-        self.views.verify(view, instance)?;
-        Ok(self.view(view)?.output())
+        Ok(self.views.get_for_instance(view, instance)?.output())
     }
 
     pub fn subscribe_node_events(

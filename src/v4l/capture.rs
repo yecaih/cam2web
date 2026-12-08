@@ -29,6 +29,28 @@ pub struct CaptureSpec {
     pub interval: Option<Fraction>,
 }
 
+impl CaptureSpec {
+    pub fn to_request(&self) -> FormatRequest {
+        FormatRequest {
+            fourcc: self.fourcc.clone(),
+            width: self.width,
+            height: self.height,
+            interval: self.interval.clone(),
+        }
+    }
+
+    fn from_raw(format: ffi::RawSpec, interval: Option<Fraction>) -> Self {
+        Self {
+            fourcc: fourcc_text(format.fourcc),
+            width: format.width,
+            height: format.height,
+            stride_bytes: format.stride_bytes,
+            size_bytes: format.size_bytes,
+            interval,
+        }
+    }
+}
+
 pub struct CapturedFrame {
     pub bytes: Vec<u8>,
     pub sequence: u32,
@@ -57,11 +79,38 @@ impl CaptureQueue {
 }
 
 impl Device {
-    pub fn start(&mut self, request: &FormatRequest) -> Result<CaptureSpec> {
+    pub fn current_capture_spec(&self) -> Result<CaptureSpec> {
+        let format = ffi::get_format(self.fd()).context("VIDIOC_G_FMT")?;
+        let interval = self.negotiate_interval(None)?;
+        Ok(CaptureSpec::from_raw(format, interval))
+    }
+
+    pub fn start(&mut self, request: Option<&FormatRequest>) -> Result<CaptureSpec> {
         ensure!(
             self.caps.has_streaming && self.caps.has_single_plane,
             "this backend requires single-plane V4L2 streaming (mplane and metadata capture are unsupported)"
         );
+        self.stop()
+            .context("release previous V4L2 stream before starting")?;
+        let spec = match request {
+            Some(request) => self.configure_capture(request)?,
+            None => self.current_capture_spec()?,
+        };
+        let fd = self.fd();
+        self.capture.start(fd)?;
+        Ok(spec)
+    }
+
+    pub fn stop(&mut self) -> Result<()> {
+        let fd = self.fd();
+        self.capture.stop(fd)
+    }
+
+    pub fn capture(&mut self, timeout_ms: i32) -> Result<CaptureEvent> {
+        self.capture.capture(self.fd(), timeout_ms)
+    }
+
+    fn configure_capture(&self, request: &FormatRequest) -> Result<CaptureSpec> {
         ensure!(
             request.width != 0 && request.height != 0,
             "width and height must be positive"
@@ -73,31 +122,10 @@ impl Device {
             );
         }
         let fourcc = parse_fourcc(&request.fourcc)?;
-        self.stop()
-            .context("release previous V4L2 stream before starting")?;
-        let negotiated_format = ffi::set_format(self.fd(), fourcc, request.width, request.height)
+        let format = ffi::set_format(self.fd(), fourcc, request.width, request.height)
             .context("VIDIOC_S_FMT")?;
         let interval = self.negotiate_interval(request.interval.as_ref())?;
-        if let Err(err) = self.start_stream() {
-            return match self.stop() {
-                Ok(()) => Err(err),
-                Err(cleanup) if is_device_lost(&cleanup) && !is_device_lost(&err) => Err(cleanup
-                    .context(format!(
-                        "stream startup failed: {err:#}; cleanup also failed"
-                    ))),
-                Err(cleanup) => {
-                    Err(err.context(format!("stream startup cleanup failed: {cleanup:#}")))
-                }
-            };
-        }
-        Ok(CaptureSpec {
-            fourcc: fourcc_text(negotiated_format.fourcc),
-            width: negotiated_format.width,
-            height: negotiated_format.height,
-            stride_bytes: negotiated_format.stride_bytes,
-            size_bytes: negotiated_format.size_bytes,
-            interval,
-        })
+        Ok(CaptureSpec::from_raw(format, interval))
     }
 
     fn negotiate_interval(&self, requested: Option<&Fraction>) -> Result<Option<Fraction>> {
@@ -115,52 +143,65 @@ impl Device {
             .is_valid()
             .then_some(negotiated_interval))
     }
+}
 
-    fn start_stream(&mut self) -> Result<()> {
+impl CaptureQueue {
+    fn start(&mut self, fd: RawFd) -> Result<()> {
+        let Err(error) = self.start_stream(fd) else {
+            return Ok(());
+        };
+        match self.stop(fd) {
+            Ok(()) => Err(error),
+            Err(cleanup) if is_device_lost(&cleanup) && !is_device_lost(&error) => Err(cleanup
+                .context(format!(
+                    "stream startup failed: {error:#}; cleanup also failed"
+                ))),
+            Err(cleanup) => {
+                Err(error.context(format!("stream startup cleanup failed: {cleanup:#}")))
+            }
+        }
+    }
+
+    fn start_stream(&mut self, fd: RawFd) -> Result<()> {
         let allocated_buffer_count =
-            ffi::request_buffers(self.fd(), BUFFER_COUNT).context("VIDIOC_REQBUFS (MMAP)")?;
-        self.capture.has_buffers = allocated_buffer_count != 0;
-        ensure!(self.capture.has_buffers, "driver allocated no MMAP buffers");
+            ffi::request_buffers(fd, BUFFER_COUNT).context("VIDIOC_REQBUFS (MMAP)")?;
+        self.has_buffers = allocated_buffer_count != 0;
+        ensure!(self.has_buffers, "driver allocated no MMAP buffers");
         for index in 0..allocated_buffer_count {
-            let mapping = MappedBuffer::map(self.fd(), index)?;
-            self.capture.mappings.push(mapping);
+            self.mappings.push(MappedBuffer::map(fd, index)?);
         }
         for index in 0..allocated_buffer_count {
-            self.enqueue_buffer(index)?;
+            enqueue_buffer(fd, index)?;
         }
-        ffi::stream(self.fd(), true).context("VIDIOC_STREAMON")?;
-        self.capture.is_streaming = true;
+        ffi::stream(fd, true).context("VIDIOC_STREAMON")?;
+        self.is_streaming = true;
         Ok(())
     }
 
-    fn enqueue_buffer(&self, index: u32) -> Result<()> {
-        ffi::queue_buffer(self.fd(), index).with_context(|| format!("VIDIOC_QBUF buffer {index}"))
-    }
-
-    pub fn stop(&mut self) -> Result<()> {
-        if self.capture.is_streaming {
-            ffi::stream(self.fd(), false).context("VIDIOC_STREAMOFF")?;
-            self.capture.is_streaming = false;
+    fn stop(&mut self, fd: RawFd) -> Result<()> {
+        if self.is_streaming {
+            ffi::stream(fd, false).context("VIDIOC_STREAMOFF")?;
+            self.is_streaming = false;
         }
-        self.capture.mappings.clear();
-        if self.capture.has_buffers {
-            ffi::request_buffers(self.fd(), 0).context("VIDIOC_REQBUFS (release)")?;
-            self.capture.has_buffers = false;
+        self.mappings.clear();
+        if self.has_buffers {
+            ffi::request_buffers(fd, 0).context("VIDIOC_REQBUFS (release)")?;
+            self.has_buffers = false;
         }
         Ok(())
     }
 
-    pub fn capture(&mut self, timeout_ms: i32) -> Result<CaptureEvent> {
-        ensure!(self.capture.is_streaming, "V4L2 capture is not running");
+    fn capture(&self, fd: RawFd, timeout_ms: i32) -> Result<CaptureEvent> {
+        ensure!(self.is_streaming, "V4L2 capture is not running");
         let deadline = u64::try_from(timeout_ms)
             .ok()
             .map(|ms| Instant::now() + Duration::from_millis(ms));
         loop {
-            if !wait_readable(self.fd(), deadline)? {
+            if !wait_readable(fd, deadline)? {
                 return Ok(CaptureEvent::Timeout);
             }
-            match ffi::dequeue_buffer(self.fd()) {
-                Ok(dequeued_buffer) => return self.copy_frame_and_requeue(&dequeued_buffer),
+            match ffi::dequeue_buffer(fd) {
+                Ok(dequeued_buffer) => return self.copy_frame_and_requeue(fd, &dequeued_buffer),
                 Err(err) if has_errno(&err, &[libc::EAGAIN]) => (),
                 Err(err) => return Err(err).context("VIDIOC_DQBUF"),
             }
@@ -170,9 +211,12 @@ impl Device {
         }
     }
 
-    fn copy_frame_and_requeue(&self, dequeued_buffer: &ffi::RawFrame) -> Result<CaptureEvent> {
+    fn copy_frame_and_requeue(
+        &self,
+        fd: RawFd,
+        dequeued_buffer: &ffi::RawFrame,
+    ) -> Result<CaptureEvent> {
         let mapping = self
-            .capture
             .mappings
             .get(dequeued_buffer.index as usize)
             .ok_or_else(|| {
@@ -197,9 +241,13 @@ impl Device {
                 })
             })
         };
-        self.enqueue_buffer(dequeued_buffer.index)?;
+        enqueue_buffer(fd, dequeued_buffer.index)?;
         capture_result
     }
+}
+
+fn enqueue_buffer(fd: RawFd, index: u32) -> Result<()> {
+    ffi::queue_buffer(fd, index).with_context(|| format!("VIDIOC_QBUF buffer {index}"))
 }
 
 impl Drop for Device {
@@ -327,6 +375,21 @@ mod tests {
         let mut bad_fraction = request;
         bad_fraction["interval"] = json!({"numerator": 1, "denominator": 30, "denomenator": 30});
         assert!(serde_json::from_value::<FormatRequest>(bad_fraction).is_err());
+    }
+
+    #[test]
+    fn queue_stays_idle_after_buffer_request_fails() {
+        use std::os::{fd::AsRawFd, unix::net::UnixStream};
+
+        let (reader, _writer) = UnixStream::pair().unwrap();
+        let fd = reader.as_raw_fd();
+        let mut queue = CaptureQueue::default();
+        let error = queue.start(fd).unwrap_err();
+        assert!(error.to_string().contains("VIDIOC_REQBUFS (MMAP)"));
+        assert!(!queue.has_buffers());
+        assert!(!queue.is_streaming);
+        assert!(queue.mappings.is_empty());
+        queue.stop(fd).unwrap();
     }
 
     #[test]

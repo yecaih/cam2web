@@ -93,27 +93,32 @@ class ViewSession {
     if (stored === null) return;
     const reloaded = performance.getEntriesByType('navigation')
       .some(entry => entry.type === 'reload');
-    const id = Number(stored);
-    if (reloaded && Number.isInteger(id)) {
-      for (const delayMs of [0, 300]) {
-        if (delayMs) await wait(delayMs);
-        const status = await this.#claim(id);
-        if (status === 204) {
-          this.#id = id;
-          this.#beat();
-          this.#announce();
-          return;
+    if (reloaded) {
+      let saved;
+      try { saved = JSON.parse(stored); } catch { /* Ignore invalid storage. */ }
+      const id = Number.isInteger(saved) ? saved : saved?.view;
+      const previousInstance = saved?.instance;
+      if (Number.isInteger(id)) {
+        for (const delayMs of [0, 300]) {
+          if (delayMs) await wait(delayMs);
+          const status = await this.#claim(id, previousInstance);
+          if (status === 204) {
+            this.#activate(id);
+            return;
+          }
+          if (status !== null && (status !== 403 || previousInstance !== undefined)) break;
         }
-        if (status !== 403) break;
       }
     }
     sessionStorage.removeItem(ViewSession.storageKey);
   }
-  async #claim(id) {
+  async #claim(id, previousInstance) {
     try {
       const reply = await fetch('/api/claim', {
         method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ view: id, instance: this.#instance }),
+        body: JSON.stringify({
+          view: id, instance: this.#instance, previous_instance: previousInstance,
+        }),
       });
       return reply.status;
     } catch {
@@ -137,11 +142,16 @@ class ViewSession {
     });
     if (!reply.ok) throw new ApiError(reply.status, `创建窗口会话失败（HTTP ${reply.status}）`);
     const { view_id: id } = await reply.json();
-    sessionStorage.setItem(ViewSession.storageKey, String(id));
+    this.#activate(id);
+    return id;
+  }
+  #activate(id) {
+    sessionStorage.setItem(ViewSession.storageKey, JSON.stringify({
+      view: id, instance: this.#instance,
+    }));
     this.#id = id;
     this.#beat();
     this.#announce();
-    return id;
   }
   #announce() {
     for (const listener of this.#idListeners) listener(this.#id);
@@ -711,8 +721,7 @@ class FieldList {
 function previewBlockReason(selection) {
   if (!selection) return '请选择采集节点';
   if (selection.capabilities?.can_stream !== true) return '此节点不支持预览';
-  if (selection.has_profile !== true) return '此节点未配置预览';
-  return '';
+  return selection.profile_error ?? '';
 }
 
 function formatSensorClock(clock) {

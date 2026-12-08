@@ -31,12 +31,19 @@ const DEVICE_IDENTITY_CHECK_INTERVAL_MS: u128 = 250;
 
 type ParameterOverrides = HashMap<(String, String), Value>;
 
+#[derive(PartialEq, Eq, Hash)]
+enum ParameterScope {
+    Profile(String),
+    Node(DeviceIdentity),
+}
+
 #[derive(Clone, Serialize)]
 struct SelectionSnapshot {
     node_id: String,
     selection_id: u64,
     capabilities: Capabilities,
     has_profile: bool,
+    profile_error: Option<String>,
     path: PathBuf,
     default_format: Option<FormatRequest>,
 }
@@ -47,6 +54,15 @@ struct SelectedDevice {
     device: Device,
     profile: Option<DeviceProfile>,
     readable_controls: BTreeMap<u32, ReadableControl>,
+}
+
+impl SelectedDevice {
+    fn parameter_scope(&self) -> ParameterScope {
+        match &self.profile {
+            Some(profile) => ParameterScope::Profile(profile.name.clone()),
+            None => ParameterScope::Node(self.identity),
+        }
+    }
 }
 
 pub(super) struct Camera {
@@ -61,7 +77,7 @@ pub(super) struct Camera {
     last_issued_id: u64,
     last_error: Option<String>,
     last_diagnostics: Diagnostics,
-    parameter_overrides: HashMap<String, ParameterOverrides>,
+    parameter_overrides: HashMap<ParameterScope, ParameterOverrides>,
 }
 
 impl Drop for Camera {
@@ -270,11 +286,7 @@ impl Camera {
             .session
             .as_ref()
             .context("start preview before editing processor parameters")?;
-        let profile = self
-            .selection
-            .as_ref()
-            .and_then(|selection| selection.profile.as_ref())
-            .context("selection has no profile")?;
+        let selection = self.selection.as_ref().context("no device selected")?;
         let mut pipeline = lock(&session.pipeline);
         pipeline.set_parameter(&instance, &parameter, value)?;
         let actual = pipeline
@@ -283,7 +295,7 @@ impl Camera {
             .find(|entry| entry.instance_id == instance && entry.parameter_id == parameter)
             .context("processor did not report the updated value")?;
         self.parameter_overrides
-            .entry(profile.name.clone())
+            .entry(selection.parameter_scope())
             .or_default()
             .insert((instance, parameter), actual.value);
         Ok(())
@@ -330,6 +342,20 @@ impl Camera {
             Err(error) => (None, Some(format!("{error:#}"))),
         };
         let capabilities = device.capabilities()?;
+        let (default_format, format_error) = match &profile {
+            Some(profile) => (Some(profile.capture.clone()), None),
+            None if profile_error.is_none() && capabilities.can_stream => {
+                match device.current_capture_spec() {
+                    Ok(spec) => (Some(spec.to_request()), None),
+                    Err(error) if is_device_lost(&error) => return Err(error),
+                    Err(error) => (
+                        None,
+                        Some(format!("read current capture format: {error:#}")),
+                    ),
+                }
+            }
+            None => (None, None),
+        };
         device.discover_sensor_controls(&path);
         anyhow::ensure!(
             identity == device_identity(&path)?,
@@ -343,7 +369,8 @@ impl Camera {
                 capabilities,
                 path,
                 has_profile: profile.is_some(),
-                default_format: profile.as_ref().map(|profile| profile.capture.clone()),
+                profile_error: profile_error.clone(),
+                default_format,
             },
             identity,
             device,
@@ -351,7 +378,7 @@ impl Camera {
             readable_controls: BTreeMap::new(),
         });
         self.last_diagnostics = Diagnostics::default();
-        self.last_error = profile_error;
+        self.last_error = profile_error.or(format_error);
         Ok(())
     }
 

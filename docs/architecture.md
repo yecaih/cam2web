@@ -27,17 +27,21 @@ flowchart LR
 ```mermaid
 stateDiagram-v2
     [*] --> Active: POST /api/session
-    Active --> Active: 心跳 / 任意 API / MJPEG 连接
-    Active --> Reclaimed: 120s 无心跳且无流
-    Active --> Released: POST /api/release
+    Active --> Active: 有效活动 / 刷新接管
+    Active --> Grace: POST /api/release（带宽限期）
+    Grace --> Active: 有效活动 / 刷新接管
+    Grace --> Reclaimed: 宽限期结束
+    Active --> Reclaimed: 120s 无活动且无流
+    Active --> Released: POST /api/release（立即释放）
+    Grace --> Released: POST /api/release（立即释放）
     Reclaimed --> [*]
     Released --> [*]
 ```
 
 - 心跳间隔 10s；服务端每 5s 扫描一次，超过 120s 未活动的 View 连同设备一起释放。
-- 页面关闭时用 `sendBeacon` 调 `/api/release` 并带 `grace_s: 15`：15 秒内有心跳或任意 API 调用（例如刷新后的新页面）就取消释放，保留选中状态；超时回收。宽限期必须大于心跳间隔（10s），避免释放请求晚到把活着的页面误回收。
-- View id 存在 `sessionStorage`：刷新页面（`navigation.type === "reload"`）复用原 View，选中状态和预览保持；复制标签页或新开窗口不复用，各自领新 id。
-- 每个页面实例有自己的 `instance` 随机串。复用已有 View 前要 `POST /api/claim`：原实例还在活动时返回 403，只有原页面已经发出释放（处于宽限期）才允许接管。这样即使 `sessionStorage` 被复制，两个页面也不会共用一个 View。
+- 页面关闭时用 `sendBeacon` 调 `/api/release` 并带 `grace_s: 15`。宽限期内有效活动会取消释放，否则由服务端回收。
+- View id 和当前页面的 `instance` 存在 `sessionStorage`。浏览器报告为刷新（`navigation.type === "reload"`）时，新页面用旧实例标识接管原 View，保留选中状态和预览；其他导航创建新 View。
+- 接管时，服务端核对旧实例并替换为新实例，同时取消待释放状态。接管无需等待旧页面的释放请求；旧实例随后到达的心跳或释放请求不会修改 View。
 
 ## 节点占用
 
@@ -63,7 +67,7 @@ sequenceDiagram
 | 路径 | 说明 |
 | --- | --- |
 | `POST /api/session` | 创建 View，返回 `{"view_id": N}` |
-| `POST /api/claim` | `{"view": N, "instance": "..."}`，接管空闲的 View；原实例仍活动时 403 |
+| `POST /api/claim` | `{"view": N, "instance": "新实例", "previous_instance": "旧实例"}`，匹配旧实例时接管原 View；不匹配返回 403。旧客户端省略 `previous_instance` 时仍可接管处于释放宽限期的 View |
 | `POST /api/heartbeat` | `{"view": N, "instance": "..."}`，保活；实例不符返回 403 |
 | `POST /api/release` | `{"view": N, "grace_s": 15}`，宽限期内有活动则取消释放，`grace_s` 缺省为 0 |
 | `GET /api/nodes/events` | 该 View 的 SSE，节点占用变化时推送 `nodes` 事件 |

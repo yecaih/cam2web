@@ -36,6 +36,49 @@ fn captured(bytes: &[u8]) -> CapturedFrame {
 }
 
 #[test]
+fn generic_pipeline_encodes_supported_capture_formats_at_native_size() {
+    for (fourcc, stride_bytes) in [("YUYV", 4), ("GREY", 2), ("RGB3", 6)] {
+        let config = PipelineConfig::generic(fourcc);
+        Pipeline::validate(&config, fourcc).unwrap();
+        let spec = capture_spec(fourcc, 2, stride_bytes);
+        let mut pipeline = Pipeline::build(&config, &spec).unwrap();
+        pipeline
+            .set_parameter("jpeg", "quality", json!(90))
+            .unwrap();
+        let frame = pipeline
+            .process(1, captured(&vec![128; spec.size_bytes as usize]))
+            .unwrap()
+            .unwrap();
+        let image = load_from_memory_with_format(&frame.jpeg, ImageFormat::Jpeg).unwrap();
+        assert_eq!((image.width(), image.height()), (spec.width, spec.height));
+    }
+}
+
+#[test]
+fn generic_pipeline_rejects_formats_requiring_a_device_specific_chain() {
+    assert!(Pipeline::validate(&PipelineConfig::generic("RGGB"), "RGGB").is_err());
+}
+
+#[test]
+fn generic_mjpg_preserves_jpeg_bytes_without_exposing_quality() {
+    let source = [80, 160, 80, 160];
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode(&source, 2, 2, image::ExtendedColorType::L8)
+        .unwrap();
+    let mut spec = capture_spec("MJPG", 2, 0);
+    spec.size_bytes = 4096;
+    let config = PipelineConfig::generic("MJPG");
+    let mut pipeline = Pipeline::build(&config, &spec).unwrap();
+    let frame = pipeline.process(1, captured(&jpeg)).unwrap().unwrap();
+    assert_eq!(frame.jpeg, jpeg);
+    assert!(pipeline.parameters().is_empty());
+    assert!(pipeline.process(1, captured(&[0; 3])).is_err());
+    assert!(pipeline.process(1, captured(&[0; 8])).is_err());
+    assert!(pipeline.process(1, captured(&[0; 4097])).is_err());
+}
+
+#[test]
 fn yuyv_skips_row_padding_and_preserves_identity() {
     let identity = FrameIdentity {
         session_id: 7,

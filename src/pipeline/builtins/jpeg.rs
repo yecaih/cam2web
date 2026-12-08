@@ -18,6 +18,34 @@ pub(in crate::pipeline) struct JpegEncode {
     quality: u8,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(in crate::pipeline) struct JpegPassthrough {}
+
+impl Module for JpegPassthrough {
+    fn output_format(&self, input: PixelFormat) -> Result<PixelFormat> {
+        ensure!(input == PixelFormat::Mjpg, "expected MJPG input");
+        Ok(PixelFormat::Jpeg)
+    }
+
+    fn output_layout(&self, input: Layout) -> Result<Layout> {
+        Ok(Layout {
+            format: PixelFormat::Jpeg,
+            stride_bytes: 0,
+            ..input
+        })
+    }
+
+    fn process(&mut self, mut frame: Frame, output: Layout) -> Result<Option<Frame>> {
+        ensure!(
+            frame.plane.starts_with(&[0xff, 0xd8]),
+            "missing JPEG SOI marker"
+        );
+        frame.layout = output;
+        Ok(Some(frame))
+    }
+}
+
 fn default_quality() -> u8 {
     80
 }

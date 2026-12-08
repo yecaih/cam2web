@@ -50,7 +50,7 @@ pub struct Pipeline {
     min_capture_bytes: usize,
     max_capture_bytes: usize,
     transforms: Vec<Stage>,
-    jpeg_encoder: Stage,
+    jpeg_output: Stage,
 }
 
 impl Pipeline {
@@ -94,13 +94,13 @@ impl Pipeline {
             });
             stage_input_layout = output_layout;
         }
-        let jpeg_encoder = stages.pop().context("missing JPEG output module")?;
+        let jpeg_output = stages.pop().context("missing JPEG output module")?;
         Ok(Self {
             capture_layout: input,
             min_capture_bytes,
             max_capture_bytes,
             transforms: stages,
-            jpeg_encoder,
+            jpeg_output,
         })
     }
 
@@ -151,16 +151,16 @@ impl Pipeline {
         }
         let encode_started_at = Instant::now();
         let jpeg = self
-            .jpeg_encoder
+            .jpeg_output
             .process(frame)?
-            .context("JPEG encoder returned no output")?;
+            .context("JPEG output module returned no frame")?;
         Ok(Some((jpeg, encode_started_at.elapsed())))
     }
 
     pub fn parameters(&self) -> Vec<Parameter> {
         self.transforms
             .iter()
-            .chain(std::iter::once(&self.jpeg_encoder))
+            .chain(std::iter::once(&self.jpeg_output))
             .flat_map(|stage| {
                 stage
                     .module_instance
@@ -179,7 +179,7 @@ impl Pipeline {
         let module_instance = self
             .transforms
             .iter_mut()
-            .chain(std::iter::once(&mut self.jpeg_encoder))
+            .chain(std::iter::once(&mut self.jpeg_output))
             .map(|stage| &mut stage.module_instance)
             .find(|module_instance| module_instance.instance_id == instance_id)
             .with_context(|| format!("unknown module instance {instance_id:?}"))?;

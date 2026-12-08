@@ -6,6 +6,6 @@ mod to_rgb;
 
 pub(super) use himax_tof::HimaxTofPair;
 pub(super) use himax_tof_metadata::HimaxTofMetadata;
-pub(super) use jpeg::JpegEncode;
+pub(super) use jpeg::{JpegEncode, JpegPassthrough};
 pub(super) use resize::ResizeNearest;
 pub(super) use to_rgb::ToRgb;
